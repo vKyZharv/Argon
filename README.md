@@ -50,8 +50,8 @@ To create a custom theme, copy `default.toml` to a new file (for example `nord.t
 1. Clone the repository and install frontend dependencies:
 
 ```bash
-git clone [https://github.com/](https://github.com/)<your-username>/<your-repo>.git
-cd <your-repo>
+git clone https://github.com/vKyZharv/Argon.git
+cd argon-gui
 npm install
 ```
 
