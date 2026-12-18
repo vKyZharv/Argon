@@ -1,0 +1,592 @@
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::ErrorKind,
+    net::TcpStream,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{RwLock, Mutex},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tauri::AppHandle;
+use tauri_plugin_shell::{process::CommandChild, ShellExt};
+
+// --- Config & Themes ---
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
+pub struct Config {
+    pub download_directory: String,
+    pub max_concurrent_downloads: u8,
+    pub max_connections: u8,
+    pub splits: u8,
+    pub max_download_limit: String, // "0" = unlimited, e.g. "2M", "500K"
+    pub theme: String,
+    pub rpc: RpcConfig,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
+pub struct RpcConfig {
+    pub host: String,
+    pub port: u16,
+    pub secret: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
+pub struct ThemeConfig {
+    pub bg: String,
+    pub surface: String,
+    pub card: String,
+    pub border: String,
+    pub text: String,
+    pub muted: String,
+    pub accent: String,
+    pub success: String,
+    pub warning: String,
+    pub danger: String,
+}
+
+impl Config {
+    pub fn with_default_dir(download_dir: PathBuf) -> Self {
+        Self {
+            download_directory: download_dir.to_string_lossy().into_owned(),
+            max_concurrent_downloads: 5,
+            max_connections: 4,
+            splits: 4,
+            max_download_limit: "0".into(),
+            theme: "default".into(),
+            rpc: RpcConfig::default(),
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self::with_default_dir(PathBuf::from("./downloads"))
+    }
+}
+
+impl Default for RpcConfig {
+    fn default() -> Self {
+        Self {
+            host: "http://127.0.0.1".into(),
+            port: 6800,
+            secret: Some("my_secret_token".into()),
+        }
+    }
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            bg: "#14100c".into(),
+            surface: "#1c1611".into(),
+            card: "#241c15".into(),
+            border: "#362a1e".into(),
+            text: "#f4ebd9".into(),
+            muted: "#a8977e".into(),
+            accent: "#f2b729".into(),
+            success: "#52c47a".into(),
+            warning: "#f97316".into(),
+            danger: "#ef5350".into(),
+        }
+    }
+}
+
+pub fn expand_dir(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    }
+}
+
+pub fn load_or_create_config(config_dir: &Path, default_download_dir: PathBuf) -> Config {
+    let config_path = config_dir.join("config.toml");
+    let themes_dir = config_dir.join("themes");
+    let default_theme_path = themes_dir.join("default.toml");
+
+    if !default_theme_path.exists() {
+        let _ = fs::create_dir_all(&themes_dir);
+        if let Ok(raw) = toml::to_string_pretty(&ThemeConfig::default()) {
+            let _ = fs::write(&default_theme_path, raw);
+        }
+    }
+
+    if let Ok(raw) = fs::read_to_string(&config_path) {
+        if let Ok(cfg) = toml::from_str(&raw) {
+            return cfg;
+        }
+    }
+
+    let cfg = Config::with_default_dir(default_download_dir);
+    let _ = save_config(config_dir, &cfg);
+    cfg
+}
+
+pub fn save_config(config_dir: &Path, cfg: &Config) -> Result<(), String> {
+    fs::create_dir_all(config_dir).map_err(|e| format!("Failed to create config dir: {e}"))?;
+    let serialized =
+        toml::to_string_pretty(cfg).map_err(|e| format!("Failed to serialize config: {e}"))?;
+    fs::write(config_dir.join("config.toml"), serialized)
+        .map_err(|e| format!("Failed to write config.toml: {e}"))
+}
+
+pub fn load_theme(config_dir: &Path, theme_name: &str) -> ThemeConfig {
+    let path = config_dir.join("themes").join(format!("{theme_name}.toml"));
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| toml::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn list_themes(config_dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(entries) = fs::read_dir(config_dir.join("themes")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("toml") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    names.push(stem.to_string());
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        names.push("default".into());
+    }
+    names.sort();
+    names
+}
+
+// --- Permanent History ---
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryEntry {
+    pub gid: String,
+    pub name: String,
+    pub path: String,
+    pub url: String,
+    pub status: String,
+    pub total_length: String,
+    pub completed_length: String,
+    pub error_message: String,
+    pub finished_at: u64,
+}
+
+impl HistoryEntry {
+    pub fn from_download(d: &Download) -> Self {
+        let file = d.files.first();
+        let path = file.map(|f| f.path.clone()).unwrap_or_default();
+        let url = file
+            .and_then(|f| f.uris.first())
+            .map(|u| u.uri.clone())
+            .unwrap_or_default();
+        let name = Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("Task {}", &d.gid[..d.gid.len().min(8)]));
+
+        let finished_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|dur| dur.as_secs())
+            .unwrap_or(0);
+
+        Self {
+            gid: d.gid.clone(),
+            name,
+            path,
+            url,
+            status: d.status.clone(),
+            total_length: d.total_length.clone(),
+            completed_length: d.completed_length.clone(),
+            error_message: d.error_message.clone(),
+            finished_at,
+        }
+    }
+}
+
+pub fn load_history(config_dir: &Path) -> Vec<HistoryEntry> {
+    fs::read_to_string(config_dir.join("history.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_history(config_dir: &Path, items: &[HistoryEntry]) -> Result<(), String> {
+    fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
+    let raw = serde_json::to_string_pretty(items).map_err(|e| e.to_string())?;
+    fs::write(config_dir.join("history.json"), raw).map_err(|e| e.to_string())
+}
+
+// --- RPC Models ---
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalStat {
+    pub download_speed: String,
+    pub num_active: String,
+    pub num_waiting: String,
+    pub num_stopped: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AriaUri {
+    #[serde(default)]
+    pub uri: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AriaFile {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub uris: Vec<AriaUri>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Download {
+    pub gid: String,
+    pub status: String,
+    pub completed_length: String,
+    pub total_length: String,
+    pub download_speed: String,
+    #[serde(default)]
+    pub error_message: String,
+    #[serde(default)]
+    pub files: Vec<AriaFile>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct DownloadLists {
+    pub running: Vec<Download>,
+    pub queued: Vec<Download>,
+    pub stopped: Vec<Download>,
+}
+
+// --- Aria2 Client ---
+
+pub struct AriaClient {
+    http: Client,
+    config: RwLock<Config>,
+    sidecar: Mutex<Option<CommandChild>>,
+}
+
+impl AriaClient {
+    pub fn new(app: &AppHandle, config: Config, config_dir: &Path) -> Result<Self, String> {
+        let sidecar = ensure_daemon(app, &config, config_dir)?;
+        Ok(Self {
+            http: Client::new(),
+            config: RwLock::new(config),
+            sidecar: Mutex::new(sidecar),
+        })
+    }
+
+    pub fn kill_sidecar(&self) {
+        if let Some(child) = self.sidecar.lock().unwrap().take() {
+            let _ = child.kill();
+        }
+    }
+
+    fn current_config(&self) -> Config {
+        self.config.read().unwrap().clone()
+    }
+
+    async fn rpc(&self, method: &str, args: Vec<Value>) -> Result<Value, String> {
+        let cfg = self.current_config();
+        let endpoint = format!("{}:{}/jsonrpc", cfg.rpc.host, cfg.rpc.port);
+
+        let mut params = Vec::new();
+        if let Some(secret) = &cfg.rpc.secret {
+            if !secret.is_empty() {
+                params.push(json!(format!("token:{secret}")));
+            }
+        }
+        params.extend(args);
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": "argon",
+            "method": method,
+            "params": params,
+        });
+
+        let res: Value = self
+            .http
+            .post(&endpoint)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("Connection error: {e}"))?
+            .json()
+            .await
+            .map_err(|e| format!("Invalid JSON response: {e}"))?;
+
+        if let Some(err) = res.get("error") {
+            return Err(format!("aria2 error: {err}"));
+        }
+        Ok(res["result"].clone())
+    }
+
+    pub async fn apply_live_config(&self, new_cfg: Config) -> Result<(), String> {
+        let abs_dir = expand_dir(&new_cfg.download_directory);
+        fs::create_dir_all(&abs_dir).map_err(|e| format!("Invalid download directory: {e}"))?;
+
+        let limit = if new_cfg.max_download_limit.trim().is_empty() {
+            "0".to_string()
+        } else {
+            new_cfg.max_download_limit.trim().to_string()
+        };
+
+        // Keep existing RPC credentials in memory until restart so the live connection stays valid
+        {
+            let mut guard = self.config.write().unwrap();
+            let active_rpc = guard.rpc.clone();
+            *guard = Config {
+                rpc: active_rpc,
+                ..new_cfg.clone()
+            };
+        }
+
+        let options = json!({
+            "dir": abs_dir.to_string_lossy(),
+            "max-concurrent-downloads": new_cfg.max_concurrent_downloads.to_string(),
+            "max-overall-download-limit": limit,
+        });
+
+        self.rpc("aria2.changeGlobalOption", vec![options]).await?;
+        Ok(())
+    }
+
+    pub async fn add_download(
+        &self,
+        url: &str,
+        custom_dir: Option<String>,
+        file_name: Option<String>,
+    ) -> Result<String, String> {
+        let cfg = self.current_config();
+        let target = custom_dir
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| cfg.download_directory.clone());
+
+        let abs_dir = expand_dir(&target);
+        fs::create_dir_all(&abs_dir).map_err(|e| e.to_string())?;
+
+        let mut options = serde_json::Map::new();
+        options.insert("dir".into(), json!(abs_dir.to_string_lossy()));
+        options.insert(
+            "max-connection-per-server".into(),
+            json!(cfg.max_connections.to_string()),
+        );
+        options.insert("split".into(), json!(cfg.splits.to_string()));
+
+        if let Some(name) = file_name.filter(|n| !n.trim().is_empty()) {
+            options.insert("out".into(), json!(name.trim()));
+        }
+
+        let res = self
+            .rpc("aria2.addUri", vec![json!([url]), Value::Object(options)])
+            .await?;
+        Ok(res.as_str().unwrap_or_default().to_string())
+    }
+
+    pub async fn get_global_stat(&self) -> Result<GlobalStat, String> {
+        let res = self.rpc("aria2.getGlobalStat", vec![]).await?;
+        serde_json::from_value(res).map_err(|e| e.to_string())
+    }
+
+    pub async fn pause_all(&self) -> Result<(), String> {
+        self.rpc("aria2.pauseAll", vec![]).await?;
+        Ok(())
+    }
+
+    pub async fn resume_all(&self) -> Result<(), String> {
+        self.rpc("aria2.unpauseAll", vec![]).await?;
+        Ok(())
+    }
+
+    pub async fn purge_stopped(&self) -> Result<(), String> {
+        self.rpc("aria2.purgeDownloadResult", vec![]).await?;
+        Ok(())
+    }
+
+    async fn fetch_group(&self, method: &str) -> Result<Vec<Download>, String> {
+        let keys = json!([
+            "gid",
+            "status",
+            "completedLength",
+            "totalLength",
+            "downloadSpeed",
+            "errorMessage",
+            "files"
+        ]);
+
+        let args = if method == "aria2.tellActive" {
+            vec![keys]
+        } else {
+            vec![json!(0), json!(50), keys]
+        };
+
+        let res = self.rpc(method, args).await?;
+        serde_json::from_value(res).map_err(|e| e.to_string())
+    }
+
+    pub async fn get_all_downloads(&self) -> Result<DownloadLists, String> {
+        Ok(DownloadLists {
+            running: self.fetch_group("aria2.tellActive").await?,
+            queued: self.fetch_group("aria2.tellWaiting").await?,
+            stopped: self.fetch_group("aria2.tellStopped").await?,
+        })
+    }
+
+    pub async fn pause(&self, gid: &str) -> Result<(), String> {
+        self.rpc("aria2.pause", vec![json!(gid)]).await?;
+        Ok(())
+    }
+
+    pub async fn resume(&self, gid: &str) -> Result<(), String> {
+        self.rpc("aria2.unpause", vec![json!(gid)]).await?;
+        Ok(())
+    }
+
+    pub async fn stop(&self, gid: &str) -> Result<(), String> {
+        self.rpc("aria2.forceRemove", vec![json!(gid)]).await?;
+        Ok(())
+    }
+
+    pub async fn remove_stopped(&self, gid: &str) -> Result<(), String> {
+        self.rpc("aria2.removeDownloadResult", vec![json!(gid)])
+            .await?;
+        Ok(())
+    }
+}
+
+// --- Daemon Helpers ---
+
+pub fn check_aria2_installed() -> Result<String, String> {
+    match Command::new("aria2c").arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            let first_line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("aria2c")
+                .to_string();
+            Ok(first_line)
+        }
+        Ok(_) => Err("aria2c returned an error when checking version.".into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Err(
+            "aria2c is not installed or not in PATH. Install it (e.g. `pacman -S aria2`, `apt install aria2`, or `brew install aria2`)."
+                .into(),
+        ),
+        Err(e) => Err(format!("Failed to check aria2c: {e}")),
+    }
+}
+
+fn ensure_daemon(
+    app: &AppHandle,
+    config: &Config,
+    config_dir: &Path,
+) -> Result<Option<CommandChild>, String> {
+    let addr = format!("127.0.0.1:{}", config.rpc.port);
+    if TcpStream::connect(&addr).is_ok() {
+        return Ok(None);
+    }
+
+    let _ = fs::create_dir_all(config_dir);
+    let session_path = config_dir.join("aria2.session");
+    if !session_path.exists() {
+        let _ = fs::write(&session_path, "");
+    }
+    let log_path = config_dir.join("aria2.log");
+
+    let mut args = vec![
+        "--enable-rpc".to_string(),
+        format!("--rpc-listen-port={}", config.rpc.port),
+        "--disable-ipv6=true".to_string(),
+        format!(
+            "--max-concurrent-downloads={}",
+            config.max_concurrent_downloads.clamp(1, 16)
+        ),
+        format!(
+            "--max-overall-download-limit={}",
+            if config.max_download_limit.trim().is_empty() {
+                "0"
+            } else {
+                config.max_download_limit.trim()
+            }
+        ),
+        format!("--input-file={}", session_path.display()),
+        format!("--save-session={}", session_path.display()),
+        "--save-session-interval=30".to_string(),
+        format!("--log={}", log_path.display()),
+        "--log-level=warn".to_string(),
+    ];
+
+    if let Some(secret) = &config.rpc.secret {
+        if !secret.is_empty() {
+            args.push(format!("--rpc-secret={secret}"));
+        }
+    }
+
+    // Try bundled sidecar first; fall back to system aria2c if unavailable
+    let sidecar_child = match app.shell().sidecar("aria2c") {
+        Ok(cmd) => {
+            let (mut rx, child) = cmd
+                .args(&args)
+                .spawn()
+                .map_err(|e| format!("Failed to spawn bundled aria2c: {e}"))?;
+
+            // Drain stdout/stderr pipe so the sidecar never blocks on full buffers
+            tauri::async_runtime::spawn(async move {
+                while rx.recv().await.is_some() {}
+            });
+            Some(child)
+        }
+        Err(_) => {
+            check_aria2_installed()?;
+            let mut cmd = Command::new("aria2c");
+            cmd.args(&args).arg("-D");
+            let output = cmd
+                .output()
+                .map_err(|e| format!("Failed to spawn system aria2c: {e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "aria2c failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+            None
+        }
+    };
+
+    for _ in 0..20 {
+        if TcpStream::connect(&addr).is_ok() {
+            return Ok(sidecar_child);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    if let Some(child) = sidecar_child {
+        let _ = child.kill();
+    }
+    Err(format!(
+        "aria2c started but port never opened. Check {}",
+        log_path.display()
+    ))
+}
