@@ -32,3 +32,64 @@ On first launch, Argon creates its configuration directory at `~/.config/argon/`
 ├── aria2.log         # aria2c daemon logs
 └── themes/
     └── default.toml  # Default color palette
+```
+
+To create a custom theme, copy `default.toml` to a new file (for example `nord.toml`) inside `~/.config/argon/themes/`, edit the hex values, and select it from the Settings tab.
+
+## Building from Source
+
+### Prerequisites
+
+- [Rust](https://rustup.rs/) and Cargo
+- [Node.js](https://nodejs.org/) and npm
+- [Tauri v2 system dependencies](https://v2.tauri.app/start/prerequisites/) for your OS
+- `aria2` installed on your machine
+
+### Setup
+
+1. Clone the repository and install frontend dependencies:
+
+```bash
+git clone [https://github.com/](https://github.com/)<your-username>/<your-repo>.git
+cd <your-repo>
+npm install
+```
+
+2. Set up the `aria2c` sidecar binary (Linux/macOS):
+
+```bash
+mkdir -p src-tauri/binaries
+TRIPLE=$(rustc -Vv | grep '^host:' | awk '{print $2}')
+cp "$(which aria2c)" "src-tauri/binaries/aria2c-$TRIPLE"
+chmod +x "src-tauri/binaries/aria2c-$TRIPLE"
+```
+
+*(On Windows, place `aria2c.exe` in `src-tauri/binaries/aria2c-x86_64-pc-windows-msvc.exe`. If you skip this step, Argon will fall back to using `aria2c` from your system PATH.)*
+
+3. Run in development mode:
+
+```bash
+cargo tauri dev
+```
+
+4. Build a production bundle:
+
+```bash
+cargo tauri build
+```
+
+## Things to Come
+
+- Native folder picker dialog in Settings and the New Task modal
+- System tray icon with minimize-to-tray support
+- Native OS notifications when downloads complete or fail
+- BitTorrent and magnet link support (`.torrent` drag-and-drop, peer count, upload stats)
+- Live download speed graph in the sidebar
+- Per-task advanced options (custom headers, cookies, proxy, and checksum verification)
+- Keyboard shortcuts (`Ctrl+N`, `Ctrl+F`, `Ctrl+,`) and optional clipboard URL detection
+- Automatic theme reloading when `.toml` files are edited
+- Persistent window size and position across restarts
+
+## License
+
+TBD
