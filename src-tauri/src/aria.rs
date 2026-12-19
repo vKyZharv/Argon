@@ -13,6 +13,7 @@ use std::{
 };
 use tauri::AppHandle;
 use tauri_plugin_shell::{process::CommandChild, ShellExt};
+use uuid::Uuid; 
 
 // --- Config & Themes ---
 
@@ -76,7 +77,7 @@ impl Default for RpcConfig {
         Self {
             host: "http://127.0.0.1".into(),
             port: 6800,
-            secret: Some("my_secret_token".into()),
+            secret: Some(Uuid::new_v4().simple().to_string()),
         }
     }
 }
@@ -297,6 +298,39 @@ impl AriaClient {
             sidecar: Mutex::new(sidecar),
         })
     }
+
+    pub async fn resume_with_new_url(
+            &self,
+            new_url: &str,
+            existing_file_path: &str,
+        ) -> Result<String, String> {
+        let path = Path::new(existing_file_path);
+        let dir = path
+            .parent()
+            .ok_or("Invalid file path")?
+            .to_string_lossy()
+            .into_owned();
+        let file_name = path
+            .file_name()
+            .ok_or("Invalid file name")?
+            .to_string_lossy()
+            .into_owned();
+
+        let cfg = self.current_config();
+        let options = json!({
+            "dir": dir,
+            "out": file_name,
+            "continue": "true",
+            "auto-file-renaming": "false",
+            "max-connection-per-server": cfg.max_connections.to_string(),
+            "split": cfg.splits.to_string(),
+            });
+
+        let res = self
+            .rpc("aria2.addUri", vec![json!([new_url]), options])
+            .await?;
+        Ok(res.as_str().unwrap_or_default().to_string())
+        }
 
     pub fn kill_sidecar(&self) {
         if let Some(child) = self.sidecar.lock().unwrap().take() {
@@ -537,7 +571,11 @@ fn ensure_daemon(
         format!("--log={}", log_path.display()),
         "--log-level=warn".to_string(),
     ];
-
+    args.push("--enable-rpc=true".into());
+    args.push("--rpc-listen-all=false".into());
+    args.push("--rpc-allow-origin-all=true".into());
+    args.push(format!("--rpc-listen-port={}", config.rpc.port));
+    
     if let Some(secret) = &config.rpc.secret {
         if !secret.is_empty() {
             args.push(format!("--rpc-secret={secret}"));

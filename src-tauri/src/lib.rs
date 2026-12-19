@@ -6,7 +6,12 @@ use aria::{
 };
 use serde::Serialize;
 use std::{path::{PathBuf, Path}, sync::Mutex};
-use tauri::{Manager, State};
+use tauri::{
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Manager, State, WindowEvent,
+};
+use tauri_plugin_notification::NotificationExt;
 
 struct AppState {
     client: Result<AriaClient, String>,
@@ -23,22 +28,49 @@ struct SettingsPayload {
     config_path: String,
 }
 
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn notify_finished(app: &AppHandle, finished: Vec<HistoryEntry>) {
+    for entry in finished {
+        let (title, body) = match entry.status.as_str() {
+            "complete" => ("Download complete", entry.name),
+            "error" => (
+                "Download failed",
+                if entry.error_message.is_empty() {
+                    entry.name
+                } else {
+                    format!("{} — {}", entry.name, entry.error_message)
+                },
+            ),
+            _ => continue,
+        };
+        let _ = app.notification().builder().title(title).body(body).show();
+    }
+}
+
 impl AppState {
     fn client(&self) -> Result<&AriaClient, String> {
         self.client.as_ref().map_err(|e| e.clone())
     }
-
-    fn record_stopped(&self, stopped: &[Download]) {
+    fn record_stopped(&self, stopped: &[Download]) -> Vec<HistoryEntry> {
         if stopped.is_empty() {
-            return;
+            return Vec::new();
         }
         let mut history = self.history.lock().unwrap();
         let mut changed = false;
+        let mut newly_finished = Vec::new();
 
         for dl in stopped {
             let entry = HistoryEntry::from_download(dl);
             if let Some(existing) = history.iter_mut().find(|h| h.gid == entry.gid) {
-                if existing.status != entry.status
+                let status_changed = existing.status != entry.status;
+                if status_changed
                     || existing.completed_length != entry.completed_length
                     || (existing.path.is_empty() && !entry.path.is_empty())
                 {
@@ -52,17 +84,25 @@ impl AppState {
                     existing.completed_length = entry.completed_length;
                     existing.error_message = entry.error_message;
                     changed = true;
+
+                    if status_changed && matches!(existing.status.as_str(), "complete" | "error") {
+                        newly_finished.push(existing.clone());
+                    }
                 }
             } else {
+                if matches!(entry.status.as_str(), "complete" | "error") {
+                    newly_finished.push(entry.clone());
+                }
                 history.insert(0, entry);
                 changed = true;
             }
         }
 
         if changed {
-            history.truncate(500); // keep the latest 500 downloads
+            history.truncate(500);
             let _ = save_history(&self.config_dir, &history);
         }
+        newly_finished
     }
 }
 
@@ -82,6 +122,22 @@ fn reveal_in_folder(path: String) -> Result<(), String> {
     } else {
         Err("File or folder no longer exists on disk.".into())
     }
+}
+
+#[tauri::command]
+async fn resume_with_new_url(
+    new_url: String,
+    existing_file_path: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let trimmed = new_url.trim();
+    if trimmed.is_empty() {
+        return Err("New URL cannot be empty".into());
+    }
+    state
+        .client()?
+        .resume_with_new_url(trimmed, &existing_file_path)
+        .await
 }
 
 #[tauri::command]
@@ -178,9 +234,13 @@ async fn add_download(
 }
 
 #[tauri::command]
-async fn get_downloads(state: State<'_, AppState>) -> Result<DownloadLists, String> {
+async fn get_downloads(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DownloadLists, String> {
     let lists = state.client()?.get_all_downloads().await?;
-    state.record_stopped(&lists.stopped);
+    let finished = state.record_stopped(&lists.stopped);
+    notify_finished(&app, finished);
     Ok(lists)
 }
 
@@ -217,8 +277,13 @@ async fn resume_all(state: State<'_, AppState>) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Keep single-instance first so relaunching focuses the hidden window
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let config_dir = app
                 .path()
@@ -241,7 +306,82 @@ pub fn run() {
                 default_download_dir,
                 history: Mutex::new(history),
             });
+
+            // Build system tray menu
+            let show_i = MenuItem::with_id(app, "show", "Show Argon", true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let pause_i = MenuItem::with_id(app, "pause_all", "Pause All", true, None::<&str>)?;
+            let resume_i = MenuItem::with_id(app, "resume_all", "Resume All", true, None::<&str>)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let quit_i = MenuItem::with_id(app, "quit", "Quit Argon", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_i, &sep1, &pause_i, &resume_i, &sep2, &quit_i])?;
+
+            let tray = TrayIconBuilder::new()
+                .tooltip("Argon")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => show_main_window(app),
+                    "pause_all" => {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Ok(c) = handle.state::<AppState>().client() {
+                                let _ = c.pause_all().await;
+                            }
+                        });
+                    }
+                    "resume_all" => {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Ok(c) = handle.state::<AppState>().client() {
+                                let _ = c.resume_all().await;
+                            }
+                        });
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+
+            let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../../static/tray.png"))?;
+            tray.icon(tray_icon).build(app)?;
+
+            // Poll aria2c in the background while hidden so notifications still fire
+            let bg_handle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let visible = bg_handle
+                    .get_webview_window("main")
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(true);
+                if visible {
+                    continue;
+                }
+                let state = bg_handle.state::<AppState>();
+                if let Ok(client) = state.client() {
+                    if let Ok(lists) = tauri::async_runtime::block_on(client.get_all_downloads()) {
+                        let finished = state.record_stopped(&lists.stopped);
+                        notify_finished(&bg_handle, finished);
+                    }
+                }
+            });
+
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.hide();
+                api.prevent_close();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             reveal_in_folder,
@@ -254,6 +394,7 @@ pub fn run() {
             delete_history_item,
             clear_history,
             add_download,
+            resume_with_new_url,
             get_downloads,
             get_global_stat,
             pause_download,

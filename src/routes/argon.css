@@ -568,6 +568,16 @@ textarea:focus,
   gap: 1rem;
 }
 
+.input-row {
+  display: flex;
+  gap: 8px;
+}
+
+.input-row input {
+  flex: 1;
+  min-width: 0;
+}
+
 .settings-card {
   background: color-mix(in srgb, var(--card, #241c15) 88%, transparent);
   backdrop-filter: blur(6px);

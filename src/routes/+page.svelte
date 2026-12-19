@@ -41,6 +41,22 @@
     finishedAt: number;
   }
 
+  interface UnifiedTask {
+    gid: string;
+    kind: "running" | "queued" | "history";
+    name: string;
+    status: string;
+    completedLength: string;
+    totalLength: string;
+    downloadSpeed?: string;
+    eta?: string;
+    errorMessage: string;
+    path: string;
+    url?: string;
+    finishedAt?: number;
+    rawHistory?: HistoryEntry;
+  }
+
   interface RpcConfig {
     host: string;
     port: number;
@@ -64,9 +80,9 @@
   }
 
   type ThemeConfig = Record<string, string>;
-  type Tab = "running" | "queued" | "history" | "settings";
+  type Tab = "all" | "running" | "queued" | "history" | "settings";
 
-  let activeTab = $state<Tab>("running");
+  let activeTab = $state<Tab>("all");
   let search = $state("");
   let selectedGid = $state<string | null>(null);
   let showModal = $state(false);
@@ -78,6 +94,9 @@
   let customDir = $state("");
   let fileName = $state("");
   let submitting = $state(false);
+  let refreshTarget = $state<HistoryEntry | null>(null);
+  let refreshUrlInput = $state("");
+  let refreshing = $state(false);
 
   // Settings state
   let settingsForm = $state<AppConfig | null>(null);
@@ -86,6 +105,34 @@
   let rpcSecretInput = $state("");
   let savingSettings = $state(false);
   let settingsNotice = $state("");
+
+  let copiedField = $state<"" | "url" | "secret">("");
+  let showSecret = $state(false);
+
+const rpcEndpoint = $derived.by(() => {
+  if (!settingsForm) return "";
+  const host = settingsForm.rpc.host.trim().replace(/\/+$/, "");
+  const base = /^https?:\/\//i.test(host) ? host : `http://${host}`;
+  return `${base}:${settingsForm.rpc.port}/jsonrpc`;
+});
+
+async function copyText(text: string, field: "url" | "secret") {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    copiedField = field;
+    setTimeout(() => {
+      if (copiedField === field) copiedField = "";
+    }, 1500);
+  } catch (err) {
+    error = String(err);
+  }
+}
+
+function regenerateSecret() {
+  rpcSecretInput = crypto.randomUUID().replaceAll("-", "");
+  settingsNotice = "New secret generated — click Save Settings and restart Argon.";
+}
 
   let lists = $state<DownloadLists>({ running: [], queued: [], stopped: [] });
   let history = $state<HistoryEntry[]>([]);
@@ -116,6 +163,73 @@
         h.name.toLowerCase().includes(q) ||
         h.url.toLowerCase().includes(q) ||
         h.gid.toLowerCase().includes(q)
+    );
+  });
+
+  const allTasks = $derived.by<UnifiedTask[]>(() => {
+    const seen = new Set<string>();
+    const items: UnifiedTask[] = [];
+
+    for (const d of lists.running) {
+      seen.add(d.gid);
+      items.push({
+        gid: d.gid,
+        kind: "running",
+        name: getFileName(d),
+        status: d.status,
+        completedLength: d.completedLength,
+        totalLength: d.totalLength,
+        downloadSpeed: d.downloadSpeed,
+        eta: formatEta(d),
+        errorMessage: d.errorMessage,
+        path: d.files?.[0]?.path ?? "",
+      });
+    }
+
+    for (const d of lists.queued) {
+      if (seen.has(d.gid)) continue;
+      seen.add(d.gid);
+      items.push({
+        gid: d.gid,
+        kind: "queued",
+        name: getFileName(d),
+        status: d.status,
+        completedLength: d.completedLength,
+        totalLength: d.totalLength,
+        errorMessage: d.errorMessage,
+        path: d.files?.[0]?.path ?? "",
+      });
+    }
+
+    for (const h of history) {
+      if (seen.has(h.gid)) continue;
+      seen.add(h.gid);
+      items.push({
+        gid: h.gid,
+        kind: "history",
+        name: h.name,
+        status: h.status,
+        completedLength: h.completedLength,
+        totalLength: h.totalLength,
+        errorMessage: h.errorMessage,
+        path: h.path,
+        url: h.url,
+        finishedAt: h.finishedAt,
+        rawHistory: h,
+      });
+    }
+
+    return items;
+  });
+
+  const filteredAll = $derived.by(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return allTasks;
+    return allTasks.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        t.gid.toLowerCase().includes(q) ||
+        (t.url?.toLowerCase().includes(q) ?? false)
     );
   });
 
@@ -209,6 +323,7 @@
   function openTab(tab: Tab) {
     activeTab = tab;
     selectedGid = null;
+    showSecret = false;
     if (tab === "settings") loadSettings();
   }
 
@@ -233,7 +348,7 @@
       urlsInput = "";
       fileName = "";
       showModal = false;
-      activeTab = "running";
+      if (activeTab !== "all") activeTab = "running";
       await refresh();
     } catch (err) {
       error = String(err);
@@ -246,10 +361,32 @@
     if (!url) return;
     try {
       await invoke("add_download", { url, customDir: null, fileName: null });
-      activeTab = "running";
+      if (activeTab !== "all") activeTab = "running";
       await refresh();
     } catch (err) {
       error = String(err);
+    }
+  }
+
+  async function handleRefreshLink(e: SubmitEvent) {
+    e.preventDefault();
+    if (!refreshTarget || !refreshUrlInput.trim() || refreshing) return;
+
+    refreshing = true;
+    error = "";
+    try {
+      await invoke("resume_with_new_url", {
+        newUrl: refreshUrlInput.trim(),
+        existingFilePath: refreshTarget.path,
+      });
+      refreshTarget = null;
+      refreshUrlInput = "";
+      if (activeTab !== "all") activeTab = "running";
+      await refresh();
+    } catch (err) {
+      error = String(err);
+    } finally {
+      refreshing = false;
     }
   }
 
@@ -304,21 +441,30 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape" && showModal) showModal = false;
+    if (e.key === "Escape") {
+      if (showModal) showModal = false;
+      if (refreshTarget) refreshTarget = null;
+    }
+  }
+
+  function onContextMenu(e: MouseEvent) {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("input, textarea")) return;
+    e.preventDefault();
   }
 </script>
 
-<svelte:window onkeydown={onKeydown} />
+<svelte:window onkeydown={onKeydown} oncontextmenu={onContextMenu} />
 
 <div class="shell">
   <!-- Left Sidebar -->
   <aside class="sidebar">
     <div class="brand">
-        <svg class="logo-svg" viewBox="0 0 32 32" width="30" height="30" aria-hidden="true">
-          <rect x="2" y="2" width="28" height="28" rx="6" fill="var(--bg, #14100c)" stroke="var(--accent, #f2b729)" stroke-width="2.5" />
-          <text x="16" y="21.5" text-anchor="middle" fill="var(--accent, #f2b729)" font-size="14" font-weight="800" font-family="inherit">Ar</text>
-        </svg>
-        <span>Argon</span>
+      <svg class="logo-svg" viewBox="0 0 32 32" width="30" height="30" aria-hidden="true">
+        <rect x="2" y="2" width="28" height="28" rx="6" fill="var(--bg, #14100c)" stroke="var(--accent, #f2b729)" stroke-width="2.5" />
+        <text x="16" y="21.5" text-anchor="middle" fill="var(--accent, #f2b729)" font-size="14" font-weight="800" font-family="inherit">Ar</text>
+      </svg>
+      <span>Argon</span>
     </div>
 
     <button class="new-btn" onclick={() => (showModal = true)}>
@@ -329,6 +475,16 @@
     </button>
 
     <nav>
+      <button class:active={activeTab === "all"} onclick={() => openTab("all")}>
+        <span class="nav-label">
+          <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none">
+            <path d="M4 6h16M4 12h16M4 18h16" />
+          </svg>
+          All
+        </span>
+        <span class="count">{allTasks.length}</span>
+      </button>
+
       <button class:active={activeTab === "running"} onclick={() => openTab("running")}>
         <span class="nav-label">
           <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none">
@@ -383,13 +539,15 @@
   <div class="workspace">
     <header class="toolbar">
       <h1 class="title">
-        {activeTab === "running"
-          ? "Downloading"
-          : activeTab === "queued"
-            ? "Waiting / Paused"
-            : activeTab === "history"
-              ? "Download History"
-              : "Settings"}
+        {activeTab === "all"
+          ? "All Downloads"
+          : activeTab === "running"
+            ? "Downloading"
+            : activeTab === "queued"
+              ? "Waiting / Paused"
+              : activeTab === "history"
+                ? "Download History"
+                : "Settings"}
       </h1>
 
       <div class="toolbar-right">
@@ -402,7 +560,10 @@
           />
         {/if}
 
-        {#if activeTab === "running"}
+        {#if activeTab === "all"}
+          <button class="tool-btn" onclick={() => runCmd("pause_all")}>Pause All</button>
+          <button class="tool-btn" onclick={() => runCmd("resume_all")}>Resume All</button>
+        {:else if activeTab === "running"}
           <button class="tool-btn" onclick={() => runCmd("pause_all")}>Pause All</button>
         {:else if activeTab === "queued"}
           <button class="tool-btn" onclick={() => runCmd("resume_all")}>Resume All</button>
@@ -496,26 +657,57 @@
             </section>
 
             <section class="settings-card">
-              <h3>RPC Engine <span class="hint">(restart required for RPC changes)</span></h3>
-              <div class="settings-grid">
-                <label>
-                  <span>RPC Host</span>
-                  <input type="text" bind:value={settingsForm.rpc.host} />
-                </label>
-                <label>
-                  <span>RPC Port</span>
-                  <input type="number" min="1024" max="65535" bind:value={settingsForm.rpc.port} />
-                </label>
-              </div>
-              <label>
-                <span>RPC Secret</span>
-                <input
-                  type="password"
-                  bind:value={rpcSecretInput}
-                  placeholder="Optional token"
-                />
-              </label>
-            </section>
+  <h3>RPC Engine <span class="hint">(restart required for RPC changes)</span></h3>
+
+  <div class="settings-grid">
+    <label>
+      <span>RPC Host</span>
+      <input type="text" bind:value={settingsForm.rpc.host} />
+    </label>
+    <label>
+      <span>RPC Port</span>
+      <input type="number" min="1024" max="65535" bind:value={settingsForm.rpc.port} />
+    </label>
+  </div>
+
+  <label>
+    <span>RPC URL (for browser extensions)</span>
+    <div class="input-row">
+      <input type="text" value={rpcEndpoint} readonly />
+      <button type="button" class="tool-btn" onclick={() => copyText(rpcEndpoint, "url")}>
+        {copiedField === "url" ? "Copied" : "Copy"}
+      </button>
+    </div>
+  </label>
+
+  <label>
+    <span>RPC Secret</span>
+  <div class="input-row">
+    <input
+      type={showSecret ? "text" : "password"}
+      bind:value={rpcSecretInput}
+      placeholder="Optional token"
+    />
+    <button
+      type="button"
+      class="tool-btn"
+      onclick={() => (showSecret = !showSecret)}
+    >
+      {showSecret ? "Hide" : "Show"}
+    </button>
+    <button
+      type="button"
+      class="tool-btn"
+      disabled={!rpcSecretInput.trim()}
+      onclick={() => copyText(rpcSecretInput.trim(), "secret")}
+    >
+      {copiedField === "secret" ? "Copied" : "Copy"}
+    </button>
+    <button type="button" class="tool-btn" onclick={regenerateSecret}>
+      Regenerate
+    </button>
+  </div>  </label>
+</section>
 
             <div class="settings-footer">
               <span class="config-path" title={configPath}>Config: {configPath}</span>
@@ -529,6 +721,127 @@
               </div>
             </div>
           </form>
+        {/if}
+      {:else if activeTab === "all"}
+        {#if filteredAll.length === 0}
+          <div class="empty-state">
+            <svg viewBox="0 0 24 24" width="42" height="42" stroke="currentColor" stroke-width="1.3" fill="none">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" />
+            </svg>
+            <p>No downloads yet</p>
+            <button class="ghost-btn" onclick={() => (showModal = true)}>Add a download</button>
+          </div>
+        {:else}
+          <div class="task-list">
+            {#each filteredAll as item (item.gid)}
+              {@const pct = getPercent(item.completedLength, item.totalLength)}
+              {@const expanded = selectedGid === item.gid}
+              <div
+                class="task-card"
+                class:selected={expanded}
+                role="button"
+                tabindex="0"
+                onclick={() => (selectedGid = expanded ? null : item.gid)}
+                onkeydown={(e) => e.key === "Enter" && (selectedGid = expanded ? null : item.gid)}
+              >
+                <div class="task-top">
+                  <div class="task-info">
+                    <span class="task-name" title={item.name}>{item.name}</span>
+                    <span class="pill {item.status}">{item.status}</span>
+                  </div>
+
+                  <div class="task-actions" role="presentation" onclick={(e) => e.stopPropagation()}>
+                    {#if item.kind === "running"}
+                      <button class="icon-btn" title="Pause" onclick={() => runCmd("pause_download", { gid: item.gid })}>
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M6 5h4v14H6zm8 0h4v14h-4z" /></svg>
+                      </button>
+                      <button class="icon-btn danger" title="Stop" onclick={() => runCmd("stop_download", { gid: item.gid })}>
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1.5" /></svg>
+                      </button>
+                    {:else if item.kind === "queued"}
+                      <button class="icon-btn" title="Resume" onclick={() => runCmd("resume_download", { gid: item.gid })}>
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M8 5v14l11-7z" /></svg>
+                      </button>
+                      <button class="icon-btn danger" title="Remove" onclick={() => runCmd("stop_download", { gid: item.gid })}>
+                        <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none"><path d="M18 6 6 18M6 6l12 12" /></svg>
+                      </button>
+                    {:else}
+                      {#if item.path}
+                        <button class="icon-btn" title="Open file" onclick={() => runCmd("open_file", { path: item.path })}>
+                          <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none">
+                            <path d="M14 3h7v7M10 14 21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5" />
+                          </svg>
+                        </button>
+                        <button class="icon-btn" title="Reveal in folder" onclick={() => runCmd("reveal_in_folder", { path: item.path })}>
+                          <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none">
+                            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
+                          </svg>
+                        </button>
+                      {/if}
+                      {#if item.status !== "complete" && item.path && item.rawHistory}
+                        <button
+                          class="icon-btn"
+                          title="Resume with new link"
+                          onclick={() => {
+                            refreshTarget = item.rawHistory ?? null;
+                            refreshUrlInput = "";
+                          }}
+                        >
+                          <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none">
+                            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                          </svg>
+                        </button>
+                      {/if}
+                      {#if item.url}
+                        <button class="icon-btn" title="Download again" onclick={() => redownload(item.url!)}>
+                          <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none">
+                            <path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5" />
+                          </svg>
+                        </button>
+                      {/if}
+                      <button class="icon-btn danger" title="Delete from history" onclick={() => runCmd("delete_history_item", { gid: item.gid })}>
+                        <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none">
+                          <path d="M18 6 6 18M6 6l12 12" />
+                        </svg>
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+
+                <div class="progress-track">
+                  <div class="progress-bar {item.status}" style="width: {pct.toFixed(1)}%"></div>
+                </div>
+
+                <div class="task-meta">
+                  <span>
+                    {formatBytes(item.completedLength)} / {formatBytes(item.totalLength)}
+                    ({pct.toFixed(1)}%)
+                  </span>
+                  <span class="meta-right">
+                    {#if item.kind === "running"}
+                      <span>↓ {formatBytes(item.downloadSpeed ?? 0)}/s</span>
+                      <span>ETA {item.eta}</span>
+                    {:else if item.errorMessage}
+                      <span class="err-inline">{item.errorMessage}</span>
+                    {:else if item.finishedAt}
+                      <span>{formatDate(item.finishedAt)}</span>
+                    {/if}
+                  </span>
+                </div>
+
+                {#if expanded}
+                  <div class="task-details">
+                    <div><strong>GID:</strong> {item.gid}</div>
+                    <div><strong>Path:</strong> {item.path || "Unavailable"}</div>
+                    {#if item.url}
+                      <div><strong>URL:</strong> {item.url}</div>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+            {/each}
+          </div>
         {/if}
       {:else if activeTab === "history"}
         {#if filteredHistory.length === 0}
@@ -563,19 +876,41 @@
                         class="icon-btn"
                         title="Open file"
                         onclick={() => runCmd("open_file", { path: item.path })}
-                        >
-                      <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none">
+                      >
+                        <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none">
                           <path d="M14 3h7v7M10 14 21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5" />
-                      </svg>
+                        </svg>
                       </button>
                       <button
-                          class="icon-btn"
-                          title="Reveal in folder"
-                          onclick={() => runCmd("reveal_in_folder", { path: item.path })}
+                        class="icon-btn"
+                        title="Reveal in folder"
+                        onclick={() => runCmd("reveal_in_folder", { path: item.path })}
                       >
-                          <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none">
+                        <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none">
                           <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
-                          </svg>
+                        </svg>
+                      </button>
+                    {/if}
+                    {#if item.status !== "complete" && item.path}
+                      <button
+                        class="icon-btn"
+                        title="Resume with new link"
+                        onclick={() => {
+                          refreshTarget = item;
+                          refreshUrlInput = "";
+                        }}
+                      >
+                        <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none">
+                          <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                          <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                        </svg>
+                      </button>
+                    {/if}
+                    {#if item.url}
+                      <button class="icon-btn" title="Download again" onclick={() => redownload(item.url)}>
+                        <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none">
+                          <path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5" />
+                        </svg>
                       </button>
                     {/if}
                     <button
@@ -715,8 +1050,14 @@
 
 <!-- Add Download Modal -->
 {#if showModal}
-  <div class="backdrop" role="presentation" onclick={() => (showModal = false)}>
-    <div class="modal" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
+  <div
+    class="backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) showModal = false;
+    }}
+  >
+    <div class="modal" role="dialog" aria-modal="true" tabindex="-1">
       <div class="modal-head">
         <h2>New Download Task</h2>
         <button class="icon-btn" onclick={() => (showModal = false)}>✕</button>
@@ -748,6 +1089,48 @@
           <button type="button" class="tool-btn" onclick={() => (showModal = false)}>Cancel</button>
           <button type="submit" class="primary-btn" disabled={submitting || !urlsInput.trim()}>
             {submitting ? "Queueing..." : "Start Download"}
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+{/if}
+
+<!-- Resume With New Link Modal -->
+{#if refreshTarget}
+  <div
+    class="backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) refreshTarget = null;
+    }}
+  >
+    <div class="modal" role="dialog" aria-modal="true" tabindex="-1">
+      <div class="modal-head">
+        <h2>Resume with New Link</h2>
+        <button class="icon-btn" onclick={() => (refreshTarget = null)}>✕</button>
+      </div>
+
+      <form onsubmit={handleRefreshLink}>
+        <label>
+          <span>Target File</span>
+          <input type="text" value={refreshTarget.path} disabled />
+        </label>
+
+        <label>
+          <span>Fresh Download URL</span>
+          <input
+            type="url"
+            placeholder="https://..."
+            bind:value={refreshUrlInput}
+            required
+          />
+        </label>
+
+        <div class="modal-actions">
+          <button type="button" class="tool-btn" onclick={() => (refreshTarget = null)}>Cancel</button>
+          <button type="submit" class="primary-btn" disabled={refreshing || !refreshUrlInput.trim()}>
+            {refreshing ? "Resuming..." : "Resume Download"}
           </button>
         </div>
       </form>
