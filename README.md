@@ -1,5 +1,7 @@
 # Argon
 
+![Argon banner](static/banner.png)
+
 Argon is a desktop download manager built with Tauri v2, Svelte 5, and aria2c. It gives you a straightforward interface for managing HTTP/HTTPS downloads, queues, history, and aria2c settings without relying on the command line.
 
 ## Features
