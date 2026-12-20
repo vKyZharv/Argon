@@ -6,14 +6,27 @@
     path: string;
   }
 
+  interface BitTorrentInfo {
+    name: string;
+  }
+
+  interface BitTorrentMeta {
+    info?: BitTorrentInfo | null;
+  }
+
   interface Download {
     gid: string;
     status: string;
     completedLength: string;
     totalLength: string;
     downloadSpeed: string;
+    uploadSpeed?: string;
+    connections?: string;
+    numSeeders?: string;
     errorMessage: string;
     files: AriaFile[];
+    followedBy?: string[];
+    bittorrent?: BitTorrentMeta | null;
   }
 
   interface DownloadLists {
@@ -49,6 +62,10 @@
     completedLength: string;
     totalLength: string;
     downloadSpeed?: string;
+    uploadSpeed?: string;
+    connections?: string;
+    numSeeders?: string;
+    isTorrent?: boolean;
     eta?: string;
     errorMessage: string;
     path: string;
@@ -93,6 +110,9 @@
   let urlsInput = $state("");
   let customDir = $state("");
   let fileName = $state("");
+  let selectedTorrents = $state<File[]>([]);
+  let isDragging = $state(false);
+  let fileInputEl = $state<HTMLInputElement | null>(null);
   let submitting = $state(false);
   let refreshTarget = $state<HistoryEntry | null>(null);
   let refreshUrlInput = $state("");
@@ -109,30 +129,45 @@
   let copiedField = $state<"" | "url" | "secret">("");
   let showSecret = $state(false);
 
-const rpcEndpoint = $derived.by(() => {
-  if (!settingsForm) return "";
-  const host = settingsForm.rpc.host.trim().replace(/\/+$/, "");
-  const base = /^https?:\/\//i.test(host) ? host : `http://${host}`;
-  return `${base}:${settingsForm.rpc.port}/jsonrpc`;
-});
+  const isMagnet = (s: string) => s.trim().toLowerCase().startsWith("magnet:");
 
-async function copyText(text: string, field: "url" | "secret") {
-  if (!text) return;
-  try {
-    await navigator.clipboard.writeText(text);
-    copiedField = field;
-    setTimeout(() => {
-      if (copiedField === field) copiedField = "";
-    }, 1500);
-  } catch (err) {
-    error = String(err);
+  const urlLines = $derived(
+    urlsInput
+      .split("\n")
+      .map((u) => u.trim())
+      .filter(Boolean)
+  );
+  const disableRename = $derived(
+    urlLines.length > 1 ||
+      urlLines.some(isMagnet) ||
+      selectedTorrents.length > 0
+  );
+  const canSubmit = $derived(urlLines.length > 0 || selectedTorrents.length > 0);
+
+  const rpcEndpoint = $derived.by(() => {
+    if (!settingsForm) return "";
+    const host = settingsForm.rpc.host.trim().replace(/\/+$/, "");
+    const base = /^https?:\/\//i.test(host) ? host : `http://${host}`;
+    return `${base}:${settingsForm.rpc.port}/jsonrpc`;
+  });
+
+  async function copyText(text: string, field: "url" | "secret") {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      copiedField = field;
+      setTimeout(() => {
+        if (copiedField === field) copiedField = "";
+      }, 1500);
+    } catch (err) {
+      error = String(err);
+    }
   }
-}
 
-function regenerateSecret() {
-  rpcSecretInput = crypto.randomUUID().replaceAll("-", "");
-  settingsNotice = "New secret generated — click Save Settings and restart Argon.";
-}
+  function regenerateSecret() {
+    rpcSecretInput = crypto.randomUUID().replaceAll("-", "");
+    settingsNotice = "New secret generated — click Save Settings and restart Argon.";
+  }
 
   let lists = $state<DownloadLists>({ running: [], queued: [], stopped: [] });
   let history = $state<HistoryEntry[]>([]);
@@ -142,6 +177,10 @@ function regenerateSecret() {
     numWaiting: "0",
     numStopped: "0",
   });
+
+  const totalUploadSpeed = $derived(
+    lists.running.reduce((sum, d) => sum + (Number(d.uploadSpeed) || 0), 0)
+  );
 
   const filteredDownloads = $derived.by(() => {
     if (activeTab !== "running" && activeTab !== "queued") return [];
@@ -180,6 +219,10 @@ function regenerateSecret() {
         completedLength: d.completedLength,
         totalLength: d.totalLength,
         downloadSpeed: d.downloadSpeed,
+        uploadSpeed: d.uploadSpeed,
+        connections: d.connections,
+        numSeeders: d.numSeeders,
+        isTorrent: isTorrent(d),
         eta: formatEta(d),
         errorMessage: d.errorMessage,
         path: d.files?.[0]?.path ?? "",
@@ -196,6 +239,9 @@ function regenerateSecret() {
         status: d.status,
         completedLength: d.completedLength,
         totalLength: d.totalLength,
+        connections: d.connections,
+        numSeeders: d.numSeeders,
+        isTorrent: isTorrent(d),
         errorMessage: d.errorMessage,
         path: d.files?.[0]?.path ?? "",
       });
@@ -327,27 +373,62 @@ function regenerateSecret() {
     if (tab === "settings") loadSettings();
   }
 
+  function closeModal() {
+    showModal = false;
+    selectedTorrents = [];
+    isDragging = false;
+  }
+
+  function queueTorrents(fileList: FileList | null) {
+    if (!fileList) return;
+    const valid = Array.from(fileList).filter((f) =>
+      f.name.toLowerCase().endsWith(".torrent")
+    );
+    if (valid.length === 0) return;
+
+    const existing = new Set(selectedTorrents.map((f) => `${f.name}:${f.size}`));
+    const fresh = valid.filter((f) => !existing.has(`${f.name}:${f.size}`));
+    if (fresh.length > 0) {
+      selectedTorrents = [...selectedTorrents, ...fresh];
+    }
+  }
+
+  function removeTorrent(index: number) {
+    selectedTorrents = selectedTorrents.filter((_, i) => i !== index);
+  }
+
+  function handleDrop(e: DragEvent) {
+    e.preventDefault();
+    isDragging = false;
+    queueTorrents(e.dataTransfer?.files ?? null);
+  }
+
   async function handleAdd(e: SubmitEvent) {
     e.preventDefault();
-    const urls = urlsInput
-      .split("\n")
-      .map((u) => u.trim())
-      .filter(Boolean);
-    if (urls.length === 0 || submitting) return;
+    if (!canSubmit || submitting) return;
 
     submitting = true;
     error = "";
+    const dir = customDir.trim() || null;
     try {
-      for (const u of urls) {
+      for (const file of selectedTorrents) {
+        const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+        await invoke("add_torrent", { bytes, customDir: dir });
+      }
+
+      for (const u of urlLines) {
+        const rename =
+          !disableRename && !isMagnet(u) ? fileName.trim() || null : null;
         await invoke("add_download", {
           url: u,
-          customDir: customDir.trim() || null,
-          fileName: urls.length === 1 ? fileName.trim() || null : null,
+          customDir: dir,
+          fileName: rename,
         });
       }
+
       urlsInput = "";
       fileName = "";
-      showModal = false;
+      closeModal();
       if (activeTab !== "all") activeTab = "running";
       await refresh();
     } catch (err) {
@@ -399,9 +480,25 @@ function regenerateSecret() {
     }
   }
 
+  function isTorrent(d: Download): boolean {
+    const path = d.files?.[0]?.path ?? "";
+    return Boolean(
+      d.bittorrent ||
+        path.startsWith("[METADATA]") ||
+        Number(d.uploadSpeed || 0) > 0 ||
+        Number(d.numSeeders || 0) > 0
+    );
+  }
+
   function getFileName(d: Download): string {
+    const btName = d.bittorrent?.info?.name?.trim();
+    if (btName) return btName;
+
     const path = d.files?.[0]?.path ?? "";
     if (!path) return `Task ${d.gid.slice(0, 8)}`;
+    if (path.startsWith("[METADATA]")) {
+      return `Fetching metadata… (${path.slice(10).trim() || d.gid.slice(0, 8)})`;
+    }
     return path.split(/[\\/]/).pop() || d.gid;
   }
 
@@ -442,7 +539,7 @@ function regenerateSecret() {
 
   function onKeydown(e: KeyboardEvent) {
     if (e.key === "Escape") {
-      if (showModal) showModal = false;
+      if (showModal) closeModal();
       if (refreshTarget) refreshTarget = null;
     }
   }
@@ -657,57 +754,58 @@ function regenerateSecret() {
             </section>
 
             <section class="settings-card">
-  <h3>RPC Engine <span class="hint">(restart required for RPC changes)</span></h3>
+              <h3>RPC Engine <span class="hint">(restart required for RPC changes)</span></h3>
 
-  <div class="settings-grid">
-    <label>
-      <span>RPC Host</span>
-      <input type="text" bind:value={settingsForm.rpc.host} />
-    </label>
-    <label>
-      <span>RPC Port</span>
-      <input type="number" min="1024" max="65535" bind:value={settingsForm.rpc.port} />
-    </label>
-  </div>
+              <div class="settings-grid">
+                <label>
+                  <span>RPC Host</span>
+                  <input type="text" bind:value={settingsForm.rpc.host} />
+                </label>
+                <label>
+                  <span>RPC Port</span>
+                  <input type="number" min="1024" max="65535" bind:value={settingsForm.rpc.port} />
+                </label>
+              </div>
 
-  <label>
-    <span>RPC URL (for browser extensions)</span>
-    <div class="input-row">
-      <input type="text" value={rpcEndpoint} readonly />
-      <button type="button" class="tool-btn" onclick={() => copyText(rpcEndpoint, "url")}>
-        {copiedField === "url" ? "Copied" : "Copy"}
-      </button>
-    </div>
-  </label>
+              <label>
+                <span>RPC URL (for browser extensions)</span>
+                <div class="input-row">
+                  <input type="text" value={rpcEndpoint} readonly />
+                  <button type="button" class="tool-btn" onclick={() => copyText(rpcEndpoint, "url")}>
+                    {copiedField === "url" ? "Copied" : "Copy"}
+                  </button>
+                </div>
+              </label>
 
-  <label>
-    <span>RPC Secret</span>
-  <div class="input-row">
-    <input
-      type={showSecret ? "text" : "password"}
-      bind:value={rpcSecretInput}
-      placeholder="Optional token"
-    />
-    <button
-      type="button"
-      class="tool-btn"
-      onclick={() => (showSecret = !showSecret)}
-    >
-      {showSecret ? "Hide" : "Show"}
-    </button>
-    <button
-      type="button"
-      class="tool-btn"
-      disabled={!rpcSecretInput.trim()}
-      onclick={() => copyText(rpcSecretInput.trim(), "secret")}
-    >
-      {copiedField === "secret" ? "Copied" : "Copy"}
-    </button>
-    <button type="button" class="tool-btn" onclick={regenerateSecret}>
-      Regenerate
-    </button>
-  </div>  </label>
-</section>
+              <label>
+                <span>RPC Secret</span>
+                <div class="input-row">
+                  <input
+                    type={showSecret ? "text" : "password"}
+                    bind:value={rpcSecretInput}
+                    placeholder="Optional token"
+                  />
+                  <button
+                    type="button"
+                    class="tool-btn"
+                    onclick={() => (showSecret = !showSecret)}
+                  >
+                    {showSecret ? "Hide" : "Show"}
+                  </button>
+                  <button
+                    type="button"
+                    class="tool-btn"
+                    disabled={!rpcSecretInput.trim()}
+                    onclick={() => copyText(rpcSecretInput.trim(), "secret")}
+                  >
+                    {copiedField === "secret" ? "Copied" : "Copy"}
+                  </button>
+                  <button type="button" class="tool-btn" onclick={regenerateSecret}>
+                    Regenerate
+                  </button>
+                </div>
+              </label>
+            </section>
 
             <div class="settings-footer">
               <span class="config-path" title={configPath}>Config: {configPath}</span>
@@ -821,6 +919,10 @@ function regenerateSecret() {
                   <span class="meta-right">
                     {#if item.kind === "running"}
                       <span>↓ {formatBytes(item.downloadSpeed ?? 0)}/s</span>
+                      {#if item.isTorrent}
+                        <span>↑ {formatBytes(item.uploadSpeed ?? 0)}/s</span>
+                        <span>{item.numSeeders ?? "0"} seed · {item.connections ?? "0"} peer</span>
+                      {/if}
                       <span>ETA {item.eta}</span>
                     {:else if item.errorMessage}
                       <span class="err-inline">{item.errorMessage}</span>
@@ -1014,6 +1116,10 @@ function regenerateSecret() {
                 <span class="meta-right">
                   {#if activeTab === "running"}
                     <span>↓ {formatBytes(item.downloadSpeed)}/s</span>
+                    {#if isTorrent(item)}
+                      <span>↑ {formatBytes(item.uploadSpeed ?? 0)}/s</span>
+                      <span>{item.numSeeders ?? "0"} seed · {item.connections ?? "0"} peer</span>
+                    {/if}
                     <span>ETA {formatEta(item)}</span>
                   {:else if item.errorMessage}
                     <span class="err-inline">{item.errorMessage}</span>
@@ -1042,6 +1148,9 @@ function regenerateSecret() {
       <div class="status-right">
         <span>Active: {stats.numActive}</span>
         <span>Waiting: {stats.numWaiting}</span>
+        {#if totalUploadSpeed > 0}
+          <span class="speed-pill">↑ {formatBytes(totalUploadSpeed)}/s</span>
+        {/if}
         <span class="speed-pill">↓ {formatBytes(stats.downloadSpeed)}/s</span>
       </div>
     </footer>
@@ -1054,25 +1163,68 @@ function regenerateSecret() {
     class="backdrop"
     role="presentation"
     onclick={(e) => {
-      if (e.target === e.currentTarget) showModal = false;
+      if (e.target === e.currentTarget) closeModal();
     }}
   >
     <div class="modal" role="dialog" aria-modal="true" tabindex="-1">
       <div class="modal-head">
         <h2>New Download Task</h2>
-        <button class="icon-btn" onclick={() => (showModal = false)}>✕</button>
+        <button class="icon-btn" onclick={closeModal}>✕</button>
       </div>
 
       <form onsubmit={handleAdd}>
         <label>
-          <span>Download URLs (one per line)</span>
+          <span>Download URLs / Magnet Links (one per line)</span>
           <textarea
             rows="4"
-            placeholder="https://example.com/archive.zip"
+            placeholder="https://example.com/archive.zip&#10;magnet:?xt=urn:btih:..."
             bind:value={urlsInput}
-            required
           ></textarea>
         </label>
+
+        <div
+          class="dropzone"
+          class:dragging={isDragging}
+          role="button"
+          tabindex="0"
+          ondragover={(e) => {
+            e.preventDefault();
+            isDragging = true;
+          }}
+          ondragleave={() => (isDragging = false)}
+          ondrop={handleDrop}
+          onclick={() => fileInputEl?.click()}
+          onkeydown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              fileInputEl?.click();
+            }
+          }}
+        >
+          <input
+            bind:this={fileInputEl}
+            type="file"
+            accept=".torrent,application/x-bittorrent"
+            multiple
+            hidden
+            onchange={(e) => {
+              queueTorrents((e.currentTarget as HTMLInputElement).files);
+              (e.currentTarget as HTMLInputElement).value = "";
+            }}
+          />
+          <span>Drop .torrent files here or click to browse</span>
+        </div>
+
+        {#if selectedTorrents.length > 0}
+          <div class="torrent-chips">
+            {#each selectedTorrents as file, i (`${file.name}:${file.size}`)}
+              <span class="chip">
+                {file.name}
+                <button type="button" onclick={() => removeTorrent(i)}>×</button>
+              </span>
+            {/each}
+          </div>
+        {/if}
 
         <div class="field-row">
           <label>
@@ -1081,13 +1233,18 @@ function regenerateSecret() {
           </label>
           <label>
             <span>Rename File (single URL)</span>
-            <input type="text" placeholder="Keep original name" bind:value={fileName} />
+            <input
+              type="text"
+              placeholder={disableRename ? "Disabled for batch, magnet, or .torrent" : "Keep original name"}
+              bind:value={fileName}
+              disabled={disableRename}
+            />
           </label>
         </div>
 
         <div class="modal-actions">
-          <button type="button" class="tool-btn" onclick={() => (showModal = false)}>Cancel</button>
-          <button type="submit" class="primary-btn" disabled={submitting || !urlsInput.trim()}>
+          <button type="button" class="tool-btn" onclick={closeModal}>Cancel</button>
+          <button type="submit" class="primary-btn" disabled={submitting || !canSubmit}>
             {submitting ? "Queueing..." : "Start Download"}
           </button>
         </div>

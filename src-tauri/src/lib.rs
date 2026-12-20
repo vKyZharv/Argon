@@ -1,15 +1,18 @@
 mod aria;
 
 use aria::{
-    list_themes, load_history, load_or_create_config, load_theme, save_config, save_history,
     AriaClient, Config, Download, DownloadLists, GlobalStat, HistoryEntry, ThemeConfig,
+    list_themes, load_history, load_or_create_config, load_theme, save_config, save_history,
 };
 use serde::Serialize;
-use std::{path::{PathBuf, Path}, sync::Mutex};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 use tauri::{
+    AppHandle, Manager, State, WindowEvent,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, State, WindowEvent,
 };
 use tauri_plugin_notification::NotificationExt;
 
@@ -54,6 +57,30 @@ fn notify_finished(app: &AppHandle, finished: Vec<HistoryEntry>) {
     }
 }
 
+async fn process_stopped(
+    app: &AppHandle,
+    state: &AppState,
+    client: &AriaClient,
+    lists: &mut DownloadLists,
+) {
+    let mut metadata_gids = Vec::new();
+    lists.stopped.retain(|dl| {
+        if dl.is_magnet_metadata() {
+            metadata_gids.push(dl.gid.clone());
+            false
+        } else {
+            true
+        }
+    });
+
+    for gid in metadata_gids {
+        let _ = client.remove_stopped(&gid).await;
+    }
+
+    let finished = state.record_stopped(&lists.stopped);
+    notify_finished(app, finished);
+}
+
 impl AppState {
     fn client(&self) -> Result<&AriaClient, String> {
         self.client.as_ref().map_err(|e| e.clone())
@@ -67,6 +94,9 @@ impl AppState {
         let mut newly_finished = Vec::new();
 
         for dl in stopped {
+            if dl.is_magnet_metadata() {
+                continue;
+            }
             let entry = HistoryEntry::from_download(dl);
             if let Some(existing) = history.iter_mut().find(|h| h.gid == entry.gid) {
                 let status_changed = existing.status != entry.status;
@@ -159,7 +189,11 @@ fn get_theme(state: State<'_, AppState>) -> ThemeConfig {
 fn get_settings(state: State<'_, AppState>) -> SettingsPayload {
     let config = load_or_create_config(&state.config_dir, state.default_download_dir.clone());
     let themes = list_themes(&state.config_dir);
-    let config_path = state.config_dir.join("config.toml").to_string_lossy().into_owned();
+    let config_path = state
+        .config_dir
+        .join("config.toml")
+        .to_string_lossy()
+        .into_owned();
     SettingsPayload {
         config,
         themes,
@@ -238,15 +272,31 @@ async fn get_downloads(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<DownloadLists, String> {
-    let lists = state.client()?.get_all_downloads().await?;
-    let finished = state.record_stopped(&lists.stopped);
-    notify_finished(&app, finished);
+    let client = state.client()?;
+
+    let mut lists = client.get_all_downloads().await?;
+    process_stopped(&app, &state, client, &mut lists).await;
     Ok(lists)
 }
 
 #[tauri::command]
 async fn get_global_stat(state: State<'_, AppState>) -> Result<GlobalStat, String> {
     state.client()?.get_global_stat().await
+}
+
+#[tauri::command]
+async fn add_torrent(
+    state: tauri::State<'_, AppState>,
+    bytes: Vec<u8>,
+    custom_dir: Option<String>,
+) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("Torrent File is Empty".into());
+    }
+    state
+        .client()?
+        .add_torrent(&bytes, custom_dir.as_deref())
+        .await
 }
 
 #[tauri::command]
@@ -314,7 +364,8 @@ pub fn run() {
             let resume_i = MenuItem::with_id(app, "resume_all", "Resume All", true, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit_i = MenuItem::with_id(app, "quit", "Quit Argon", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_i, &sep1, &pause_i, &resume_i, &sep2, &quit_i])?;
+            let menu =
+                Menu::with_items(app, &[&show_i, &sep1, &pause_i, &resume_i, &sep2, &quit_i])?;
 
             let tray = TrayIconBuilder::new()
                 .tooltip("Argon")
@@ -352,25 +403,30 @@ pub fn run() {
                     }
                 });
 
-            let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../../static/tray.png"))?;
+            let tray_icon =
+                tauri::image::Image::from_bytes(include_bytes!("../../static/tray.png"))?;
             tray.icon(tray_icon).build(app)?;
 
-            // Poll aria2c in the background while hidden so notifications still fire
             let bg_handle = app.handle().clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                let visible = bg_handle
-                    .get_webview_window("main")
-                    .and_then(|w| w.is_visible().ok())
-                    .unwrap_or(true);
-                if visible {
-                    continue;
-                }
-                let state = bg_handle.state::<AppState>();
-                if let Ok(client) = state.client() {
-                    if let Ok(lists) = tauri::async_runtime::block_on(client.get_all_downloads()) {
-                        let finished = state.record_stopped(&lists.stopped);
-                        notify_finished(&bg_handle, finished);
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let visible = bg_handle
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(true);
+                    if visible {
+                        continue;
+                    }
+                    let state = bg_handle.state::<AppState>();
+                    if let Ok(client) = state.client() {
+                        if let Ok(mut lists) =
+                            tauri::async_runtime::block_on(client.get_all_downloads())
+                        {
+                            tauri::async_runtime::block_on(process_stopped(
+                                &bg_handle, &state, client, &mut lists,
+                            ));
+                        }
                     }
                 }
             });
@@ -394,6 +450,7 @@ pub fn run() {
             delete_history_item,
             clear_history,
             add_download,
+            add_torrent,
             resume_with_new_url,
             get_downloads,
             get_global_stat,

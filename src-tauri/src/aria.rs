@@ -1,21 +1,36 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     fs,
     io::ErrorKind,
     net::TcpStream,
     path::{Path, PathBuf},
     process::Command,
-    sync::{RwLock, Mutex},
+    sync::{Mutex, RwLock},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::AppHandle;
-use tauri_plugin_shell::{process::CommandChild, ShellExt};
-use uuid::Uuid; 
+use tauri_plugin_shell::{ShellExt, process::CommandChild};
+use uuid::Uuid;
 
 // --- Config & Themes ---
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BitTorrentInfo {
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BitTorrentMeta {
+    #[serde(default)]
+    pub info: Option<BitTorrentInfo>,
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(default)]
@@ -208,6 +223,22 @@ impl HistoryEntry {
             .map(|dur| dur.as_secs())
             .unwrap_or(0);
 
+        let name = d
+            .bittorrent
+            .as_ref()
+            .and_then(|bt| bt.info.as_ref())
+            .map(|i| i.name.as_str())
+            .filter(|n| !n.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                Path::new(&path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+                    .map(String::from)
+            })
+            .unwrap_or_else(|| format!("Task {}", &d.gid[..d.gid.len().min(8)]));
+
         Self {
             gid: d.gid.clone(),
             name,
@@ -269,9 +300,24 @@ pub struct Download {
     pub total_length: String,
     pub download_speed: String,
     #[serde(default)]
+    pub upload_speed: String,
+    #[serde(default)]
+    pub connections: String,
+    #[serde(default)]
+    pub num_seeders: String,
+    #[serde(default)]
     pub error_message: String,
     #[serde(default)]
     pub files: Vec<AriaFile>,
+    #[serde(default)]
+    pub followed_by: Vec<String>,
+    #[serde(default)]
+    pub bittorrent: Option<BitTorrentMeta>,
+}
+impl Download {
+    pub fn is_magnet_metadata(&self) -> bool {
+        !self.followed_by.is_empty()
+    }
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -298,12 +344,44 @@ impl AriaClient {
             sidecar: Mutex::new(sidecar),
         })
     }
+    pub async fn add_torrent(
+        &self,
+        torrent_bytes: &[u8],
+        custom_dir: Option<&str>,
+    ) -> Result<String, String> {
+        let cfg = self.current_config();
+        let target = custom_dir
+            .filter(|d| !d.trim().is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| cfg.download_directory.clone());
+
+        let abs_dir = expand_dir(&target);
+        fs::create_dir_all(&abs_dir).map_err(|e| e.to_string())?;
+
+        let mut opts = serde_json::Map::new();
+        opts.insert("dir".into(), json!(abs_dir.to_string_lossy()));
+
+        let res = self
+            .rpc(
+                "aria2.addTorrent",
+                vec![
+                    json!(BASE64.encode(torrent_bytes)),
+                    json!([]),
+                    Value::Object(opts),
+                ],
+            )
+            .await?;
+
+        res.as_str()
+            .map(String::from)
+            .ok_or_else(|| "Unexpected response from aria2.addTorrent".into())
+    }
 
     pub async fn resume_with_new_url(
-            &self,
-            new_url: &str,
-            existing_file_path: &str,
-        ) -> Result<String, String> {
+        &self,
+        new_url: &str,
+        existing_file_path: &str,
+    ) -> Result<String, String> {
         let path = Path::new(existing_file_path);
         let dir = path
             .parent()
@@ -318,19 +396,19 @@ impl AriaClient {
 
         let cfg = self.current_config();
         let options = json!({
-            "dir": dir,
-            "out": file_name,
-            "continue": "true",
-            "auto-file-renaming": "false",
-            "max-connection-per-server": cfg.max_connections.to_string(),
-            "split": cfg.splits.to_string(),
-            });
+        "dir": dir,
+        "out": file_name,
+        "continue": "true",
+        "auto-file-renaming": "false",
+        "max-connection-per-server": cfg.max_connections.to_string(),
+        "split": cfg.splits.to_string(),
+        });
 
         let res = self
             .rpc("aria2.addUri", vec![json!([new_url]), options])
             .await?;
         Ok(res.as_str().unwrap_or_default().to_string())
-        }
+    }
 
     pub fn kill_sidecar(&self) {
         if let Some(child) = self.sidecar.lock().unwrap().take() {
@@ -467,8 +545,13 @@ impl AriaClient {
             "completedLength",
             "totalLength",
             "downloadSpeed",
+            "uploadSpeed",
+            "connections",
+            "numSeeders",
             "errorMessage",
-            "files"
+            "files",
+            "followedBy",
+            "bittorrent"
         ]);
 
         let args = if method == "aria2.tellActive" {
@@ -571,11 +654,15 @@ fn ensure_daemon(
         format!("--log={}", log_path.display()),
         "--log-level=warn".to_string(),
     ];
-    args.push("--enable-rpc=true".into());
     args.push("--rpc-listen-all=false".into());
     args.push("--rpc-allow-origin-all=true".into());
-    args.push(format!("--rpc-listen-port={}", config.rpc.port));
-    
+    args.push("--enable-dht=true".into());
+    args.push("--enable-peer-exchange=true".into());
+    args.push("--bt-save-metadata=true".into());
+    args.push("--bt-load-saved-metadata=true".into());
+    args.push("--follow-torrent=true".into());
+    args.push("--seed-ratio=0.0".into());
+
     if let Some(secret) = &config.rpc.secret {
         if !secret.is_empty() {
             args.push(format!("--rpc-secret={secret}"));
@@ -591,9 +678,7 @@ fn ensure_daemon(
                 .map_err(|e| format!("Failed to spawn bundled aria2c: {e}"))?;
 
             // Drain stdout/stderr pipe so the sidecar never blocks on full buffers
-            tauri::async_runtime::spawn(async move {
-                while rx.recv().await.is_some() {}
-            });
+            tauri::async_runtime::spawn(async move { while rx.recv().await.is_some() {} });
             Some(child)
         }
         Err(_) => {
