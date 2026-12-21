@@ -285,21 +285,6 @@ async fn get_global_stat(state: State<'_, AppState>) -> Result<GlobalStat, Strin
 }
 
 #[tauri::command]
-async fn add_torrent(
-    state: tauri::State<'_, AppState>,
-    bytes: Vec<u8>,
-    custom_dir: Option<String>,
-) -> Result<String, String> {
-    if bytes.is_empty() {
-        return Err("Torrent File is Empty".into());
-    }
-    state
-        .client()?
-        .add_torrent(&bytes, custom_dir.as_deref())
-        .await
-}
-
-#[tauri::command]
 async fn pause_download(gid: String, state: State<'_, AppState>) -> Result<(), String> {
     state.client()?.pause(&gid).await
 }
@@ -322,6 +307,33 @@ async fn pause_all(state: State<'_, AppState>) -> Result<(), String> {
 #[tauri::command]
 async fn resume_all(state: State<'_, AppState>) -> Result<(), String> {
     state.client()?.resume_all().await
+}
+
+#[tauri::command]
+fn inspect_torrent(bytes: Vec<u8>) -> Result<aria::TorrentPreview, String> {
+    if bytes.is_empty() {
+        return Err("Torrent file is empty".into());
+    }
+    aria::inspect_torrent(&bytes)
+}
+
+#[tauri::command]
+async fn add_torrent(
+    bytes: Vec<u8>,
+    custom_dir: Option<String>,
+    select_files: Option<Vec<usize>>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("Torrent file is empty".into());
+    }
+    if matches!(select_files.as_deref(), Some([])) {
+        return Err("Select at least one file from the torrent".into());
+    }
+    state
+        .client()?
+        .add_torrent(&bytes, custom_dir.as_deref(), select_files.as_deref())
+        .await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -419,14 +431,13 @@ pub fn run() {
                         continue;
                     }
                     let state = bg_handle.state::<AppState>();
-                    if let Ok(client) = state.client() {
-                        if let Ok(mut lists) =
+                    if let Ok(client) = state.client()
+                        && let Ok(mut lists) =
                             tauri::async_runtime::block_on(client.get_all_downloads())
-                        {
-                            tauri::async_runtime::block_on(process_stopped(
-                                &bg_handle, &state, client, &mut lists,
-                            ));
-                        }
+                    {
+                        tauri::async_runtime::block_on(process_stopped(
+                            &bg_handle, &state, client, &mut lists,
+                        ));
                     }
                 }
             });
@@ -451,6 +462,7 @@ pub fn run() {
             clear_history,
             add_download,
             add_torrent,
+            inspect_torrent,
             resume_with_new_url,
             get_downloads,
             get_global_stat,
@@ -463,10 +475,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| {
-            if let tauri::RunEvent::Exit = event {
-                if let Ok(client) = app.state::<AppState>().client() {
-                    client.kill_sidecar();
-                }
+            if let tauri::RunEvent::Exit = event
+                && let Ok(client) = app.state::<AppState>().client()
+            {
+                client.kill_sidecar();
             }
         });
 }

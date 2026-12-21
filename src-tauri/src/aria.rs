@@ -3,6 +3,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     io::ErrorKind,
     net::TcpStream,
@@ -23,6 +24,28 @@ use uuid::Uuid;
 pub struct BitTorrentInfo {
     #[serde(default)]
     pub name: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentFileEntry {
+    pub index: usize, // 1-based for aria2 select-file
+    pub path: String,
+    pub length: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentPreview {
+    pub name: String,
+    pub total_length: u64,
+    pub files: Vec<TorrentFileEntry>,
+}
+
+enum BVal {
+    Int(i64),
+    Bytes(Vec<u8>),
+    List(Vec<BVal>),
+    Dict(BTreeMap<Vec<u8>, BVal>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -114,12 +137,166 @@ impl Default for ThemeConfig {
     }
 }
 
+fn parse_bencode(data: &[u8], pos: &mut usize) -> Result<BVal, String> {
+    let &b = data.get(*pos).ok_or("Unexpected end of torrent data")?;
+    match b {
+        b'i' => {
+            *pos += 1;
+            let end = data[*pos..]
+                .iter()
+                .position(|&c| c == b'e')
+                .ok_or("Unterminated bencode integer")?;
+            let s = std::str::from_utf8(&data[*pos..*pos + end])
+                .map_err(|_| "Invalid integer encoding")?;
+            let val = s.parse::<i64>().map_err(|_| "Invalid bencode integer")?;
+            *pos += end + 1;
+            Ok(BVal::Int(val))
+        }
+        b'l' => {
+            *pos += 1;
+            let mut items = Vec::new();
+            while *pos < data.len() && data[*pos] != b'e' {
+                items.push(parse_bencode(data, pos)?);
+            }
+            if data.get(*pos) != Some(&b'e') {
+                return Err("Unterminated bencode list".into());
+            }
+            *pos += 1;
+            Ok(BVal::List(items))
+        }
+        b'd' => {
+            *pos += 1;
+            let mut map = BTreeMap::new();
+            while *pos < data.len() && data[*pos] != b'e' {
+                let key = match parse_bencode(data, pos)? {
+                    BVal::Bytes(k) => k,
+                    _ => return Err("Dictionary key must be bytes".into()),
+                };
+                let val = parse_bencode(data, pos)?;
+                map.insert(key, val);
+            }
+            if data.get(*pos) != Some(&b'e') {
+                return Err("Unterminated bencode dict".into());
+            }
+            *pos += 1;
+            Ok(BVal::Dict(map))
+        }
+        b'0'..=b'9' => {
+            let colon = data[*pos..]
+                .iter()
+                .position(|&c| c == b':')
+                .ok_or("Missing colon in bencode string")?;
+            let len_str = std::str::from_utf8(&data[*pos..*pos + colon])
+                .map_err(|_| "Invalid string length")?;
+            let len = len_str
+                .parse::<usize>()
+                .map_err(|_| "Invalid bencode string length")?;
+            let start = *pos + colon + 1;
+            let end = start.checked_add(len).ok_or("String length overflow")?;
+            if end > data.len() {
+                return Err("Unexpected EOF in bencode string".into());
+            }
+            *pos = end;
+            Ok(BVal::Bytes(data[start..end].to_vec()))
+        }
+        _ => Err(format!("Invalid bencode token at byte {pos}")),
+    }
+}
+
+pub fn inspect_torrent(bytes: &[u8]) -> Result<TorrentPreview, String> {
+    let mut pos = 0;
+    let root = parse_bencode(bytes, &mut pos)?;
+    let root_dict = match root {
+        BVal::Dict(d) => d,
+        _ => return Err("Invalid torrent: root is not a dictionary".into()),
+    };
+    let info = match root_dict.get(b"info".as_slice()) {
+        Some(BVal::Dict(d)) => d,
+        _ => return Err("Invalid torrent: missing info dictionary".into()),
+    };
+
+    let get_str = |map: &BTreeMap<Vec<u8>, BVal>, utf8: &[u8], raw: &[u8]| {
+        map.get(utf8)
+            .or_else(|| map.get(raw))
+            .and_then(|v| match v {
+                BVal::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                _ => None,
+            })
+    };
+
+    let name = get_str(info, b"name.utf-8", b"name")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Unnamed torrent".into());
+
+    let mut files = Vec::new();
+    let mut total_length: u64 = 0;
+
+    if let Some(BVal::List(entries)) = info.get(b"files".as_slice()) {
+        for (idx, entry) in entries.iter().enumerate() {
+            let dict = match entry {
+                BVal::Dict(d) => d,
+                _ => continue,
+            };
+            let length = match dict.get(b"length".as_slice()) {
+                Some(BVal::Int(n)) if *n >= 0 => *n as u64,
+                _ => 0,
+            };
+            let parts = dict
+                .get(b"path.utf-8".as_slice())
+                .or_else(|| dict.get(b"path".as_slice()))
+                .and_then(|v| match v {
+                    BVal::List(l) => Some(
+                        l.iter()
+                            .filter_map(|p| match p {
+                                BVal::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_default();
+
+            let path = if parts.is_empty() {
+                format!("file_{}", idx + 1)
+            } else {
+                parts.join("/")
+            };
+
+            total_length = total_length.saturating_add(length);
+            files.push(TorrentFileEntry {
+                index: idx + 1,
+                path,
+                length,
+            });
+        }
+    } else if let Some(BVal::Int(len)) = info.get(b"length".as_slice()) {
+        let length = (*len).max(0) as u64;
+        total_length = length;
+        files.push(TorrentFileEntry {
+            index: 1,
+            path: name.clone(),
+            length,
+        });
+    }
+
+    if files.is_empty() {
+        return Err("Torrent contains no downloadable files".into());
+    }
+
+    Ok(TorrentPreview {
+        name,
+        total_length,
+        files,
+    })
+}
+
 pub fn expand_dir(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
     }
     let p = PathBuf::from(trimmed);
     if p.is_absolute() {
@@ -141,10 +318,10 @@ pub fn load_or_create_config(config_dir: &Path, default_download_dir: PathBuf) -
         }
     }
 
-    if let Ok(raw) = fs::read_to_string(&config_path) {
-        if let Ok(cfg) = toml::from_str(&raw) {
-            return cfg;
-        }
+    if let Ok(raw) = fs::read_to_string(&config_path)
+        && let Ok(cfg) = toml::from_str(&raw)
+    {
+        return cfg;
     }
 
     let cfg = Config::with_default_dir(default_download_dir);
@@ -173,10 +350,10 @@ pub fn list_themes(config_dir: &Path) -> Vec<String> {
     if let Ok(entries) = fs::read_dir(config_dir.join("themes")) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("toml") {
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    names.push(stem.to_string());
-                }
+            if path.extension().and_then(|s| s.to_str()) == Some("toml")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                names.push(stem.to_string());
             }
         }
     }
@@ -211,7 +388,7 @@ impl HistoryEntry {
             .and_then(|f| f.uris.first())
             .map(|u| u.uri.clone())
             .unwrap_or_default();
-        let name = Path::new(&path)
+        let _name = Path::new(&path)
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|n| !n.is_empty())
@@ -348,6 +525,7 @@ impl AriaClient {
         &self,
         torrent_bytes: &[u8],
         custom_dir: Option<&str>,
+        select_files: Option<&[usize]>,
     ) -> Result<String, String> {
         let cfg = self.current_config();
         let target = custom_dir
@@ -360,6 +538,18 @@ impl AriaClient {
 
         let mut opts = serde_json::Map::new();
         opts.insert("dir".into(), json!(abs_dir.to_string_lossy()));
+
+        if let Some(indices) = select_files.filter(|list| !list.is_empty()) {
+            let mut sorted = indices.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            let spec = sorted
+                .iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            opts.insert("select-file".into(), json!(spec));
+        }
 
         let res = self
             .rpc(
@@ -425,10 +615,10 @@ impl AriaClient {
         let endpoint = format!("{}:{}/jsonrpc", cfg.rpc.host, cfg.rpc.port);
 
         let mut params = Vec::new();
-        if let Some(secret) = &cfg.rpc.secret {
-            if !secret.is_empty() {
-                params.push(json!(format!("token:{secret}")));
-            }
+        if let Some(secret) = &cfg.rpc.secret
+            && !secret.is_empty()
+        {
+            params.push(json!(format!("token:{secret}")));
         }
         params.extend(args);
 
@@ -663,10 +853,10 @@ fn ensure_daemon(
     args.push("--follow-torrent=true".into());
     args.push("--seed-ratio=0.0".into());
 
-    if let Some(secret) = &config.rpc.secret {
-        if !secret.is_empty() {
-            args.push(format!("--rpc-secret={secret}"));
-        }
+    if let Some(secret) = &config.rpc.secret
+        && !secret.is_empty()
+    {
+        args.push(format!("--rpc-secret={secret}"));
     }
 
     // Try bundled sidecar first; fall back to system aria2c if unavailable
