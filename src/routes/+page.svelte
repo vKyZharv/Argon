@@ -9,9 +9,11 @@
     ThemeConfig,
     UnifiedTask,
   } from "#lib/types";
-  import { downloadToTask, formatBytes, historyToTask } from "#lib/utils";
+  import { downloadToTask, formatBytes, historyToTask, isMagnet } from "#lib/utils";
+  import TopBar from "#lib/components/TopBar.svelte";
   import Sidebar from "#lib/components/Sidebar.svelte";
-  import TaskCard from "#lib/components/TaskCard.svelte";
+  import TaskList from "#lib/components/TaskList.svelte";
+  import InspectorPanel from "#lib/components/InspectorPanel.svelte";
   import SettingsView from "#lib/components/SettingsView.svelte";
   import AddDownloadModal from "#lib/components/AddDownloadModal.svelte";
   import RefreshLinkModal from "#lib/components/RefreshLinkModal.svelte";
@@ -33,6 +35,8 @@
     numWaiting: "0",
     numStopped: "0",
   });
+  let globalSpeedSamples = $state<number[]>([]);
+  let peakSpeeds = $state<Record<string, number>>({});
 
   const totalUploadSpeed = $derived(
     lists.running.reduce((sum, d) => sum + (Number(d.uploadSpeed) || 0), 0)
@@ -53,6 +57,10 @@
     return items;
   });
 
+  const torrentTasks = $derived(
+    allTasks.filter((t) => t.isTorrent || (t.url ? isMagnet(t.url) : false))
+  );
+
   const displayedTasks = $derived.by<UnifiedTask[]>(() => {
     const base =
       activeTab === "all"
@@ -61,7 +69,9 @@
           ? runningTasks
           : activeTab === "queued"
             ? queuedTasks
-            : historyTasks;
+            : activeTab === "torrents"
+              ? torrentTasks
+              : historyTasks;
 
     const q = search.trim().toLowerCase();
     if (!q) return base;
@@ -73,11 +83,18 @@
     );
   });
 
+  const selectedTask = $derived(
+    activeTab !== "settings" && selectedGid
+      ? allTasks.find((t) => t.gid === selectedGid) ?? null
+      : null
+  );
+
   const counts = $derived({
     all: allTasks.length,
-    running: lists.running.length,
-    queued: lists.queued.length,
-    history: history.length,
+    running: runningTasks.length,
+    queued: queuedTasks.length,
+    history: historyTasks.length,
+    torrents: torrentTasks.length,
   });
 
   async function loadTheme() {
@@ -102,10 +119,20 @@
       stats = st;
       connected = true;
       error = "";
+
+      globalSpeedSamples = [...globalSpeedSamples, Number(st.downloadSpeed) || 0].slice(-60);
+
+      const nextPeaks = { ...peakSpeeds };
+      for (const d of dl.running) {
+        const cur = Number(d.downloadSpeed) || 0;
+        if (cur > (nextPeaks[d.gid] ?? 0)) nextPeaks[d.gid] = cur;
+      }
+      peakSpeeds = nextPeaks;
     } catch (e) {
       connected = false;
       error = String(e);
     }
+
     try {
       history = await invoke<HistoryEntry[]>("get_history");
     } catch {
@@ -122,12 +149,15 @@
 
   function openTab(tab: Tab) {
     activeTab = tab;
-    selectedGid = null;
+    if (tab === "settings") selectedGid = null;
   }
 
   async function runCmd(cmd: string, args: Record<string, unknown> = {}) {
     try {
       await invoke(cmd, args);
+      if (cmd === "delete_history_item" && args.gid === selectedGid) {
+        selectedGid = null;
+      }
       await refresh();
     } catch (err) {
       error = String(err);
@@ -158,9 +188,15 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
+      e.preventDefault();
+      showModal = true;
+      return;
+    }
     if (e.key === "Escape") {
       if (showModal) showModal = false;
-      if (refreshTarget) refreshTarget = null;
+      else if (refreshTarget) refreshTarget = null;
+      else if (selectedGid) selectedGid = null;
     }
   }
 
@@ -173,112 +209,78 @@
 
 <svelte:window onkeydown={onKeydown} oncontextmenu={onContextMenu} />
 
-<div class="shell">
-  <Sidebar {activeTab} {counts} onTab={openTab} onNewTask={() => (showModal = true)} />
+<div class="app-shell">
+  <TopBar
+    {activeTab}
+    bind:search
+    downloadSpeed={stats.downloadSpeed}
+    onTab={openTab}
+    onCmd={(cmd) => runCmd(cmd)}
+    onNewTask={() => (showModal = true)}
+  />
 
-  <div class="workspace">
-    <header class="toolbar">
-      <h1 class="title">
-        {activeTab === "all"
-          ? "All Downloads"
-          : activeTab === "running"
-            ? "Downloading"
-            : activeTab === "queued"
-              ? "Waiting / Paused"
-              : activeTab === "history"
-                ? "Download History"
-                : "Settings"}
-      </h1>
+  {#if error}
+    <div class="alert">{error}</div>
+  {/if}
 
-      <div class="toolbar-right">
-        {#if activeTab !== "settings"}
-          <input
-            class="search"
-            type="search"
-            placeholder="Filter tasks..."
-            bind:value={search}
-          />
-        {/if}
+  <div class="workspace-grid" class:with-detail={Boolean(selectedTask)}>
+    <Sidebar
+      {activeTab}
+      {counts}
+      downSpeed={stats.downloadSpeed}
+      upSpeed={totalUploadSpeed}
+      samples={globalSpeedSamples}
+      onTab={openTab}
+    />
 
-        {#if activeTab === "all"}
-          <button class="tool-btn" onclick={() => runCmd("pause_all")}>Pause All</button>
-          <button class="tool-btn" onclick={() => runCmd("resume_all")}>Resume All</button>
-        {:else if activeTab === "running"}
-          <button class="tool-btn" onclick={() => runCmd("pause_all")}>Pause All</button>
-        {:else if activeTab === "queued"}
-          <button class="tool-btn" onclick={() => runCmd("resume_all")}>Resume All</button>
-        {:else if activeTab === "history"}
-          <button
-            class="tool-btn danger"
-            disabled={history.length === 0}
-            onclick={() => runCmd("clear_history")}
-          >
-            Clear History
-          </button>
-        {:else}
-          <button class="tool-btn" onclick={loadTheme}>Reload Theme</button>
-        {/if}
-      </div>
-    </header>
-
-    {#if error}
-      <div class="alert">{error}</div>
-    {/if}
-
-    <main class="content">
+    <main class="center-pane">
       {#if activeTab === "settings"}
-        <SettingsView onThemeChanged={loadTheme} onError={(msg) => (error = msg)} />
-      {:else if displayedTasks.length === 0}
-        <div class="empty-state">
-          <svg viewBox="0 0 24 24" width="42" height="42" stroke="currentColor" stroke-width="1.3" fill="none">
-            {#if activeTab === "history"}
-              <path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5M12 7v5l3 2" />
-            {:else}
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" />
-            {/if}
-          </svg>
-          <p>
-            {activeTab === "all"
-              ? "No downloads yet"
-              : activeTab === "history"
-                ? "No download history yet"
-                : `No ${activeTab} tasks`}
-          </p>
-          {#if activeTab !== "history"}
-            <button class="ghost-btn" onclick={() => (showModal = true)}>Add a download</button>
-          {/if}
+        <div class="settings-wrap">
+          <div class="settings-head">
+            <div>
+              <h1>Settings</h1>
+              <p class="settings-sub">Configure downloads, appearance, and local aria2c RPC.</p>
+            </div>
+            <button type="button" class="tool-btn" onclick={loadTheme}>Reload Theme</button>
+          </div>
+          <SettingsView onThemeChanged={loadTheme} onError={(msg) => (error = msg)} />
         </div>
       {:else}
-        <div class="task-list">
-          {#each displayedTasks as item (item.gid)}
-            <TaskCard
-              {item}
-              expanded={selectedGid === item.gid}
-              onToggle={() => (selectedGid = selectedGid === item.gid ? null : item.gid)}
-              onCmd={runCmd}
-              onRedownload={redownload}
-              onRefreshLink={(entry) => (refreshTarget = entry)}
-            />
-          {/each}
-        </div>
+        <TaskList
+          tasks={displayedTasks}
+          {activeTab}
+          {selectedGid}
+          onSelect={(gid) => (selectedGid = selectedGid === gid ? null : gid)}
+          onCmd={runCmd}
+          onNewTask={() => (showModal = true)}
+        />
       {/if}
     </main>
 
-    <footer class="statusbar">
-      <div class="status-left">
-        <span class="dot" class:online={connected}></span>
-        <span>{connected ? "aria2c RPC connected" : "Disconnected"}</span>
-      </div>
-      <div class="status-right">
-        <span>Active: {stats.numActive}</span>
-        <span>Waiting: {stats.numWaiting}</span>
-        {#if totalUploadSpeed > 0}
-          <span class="speed-pill">↑ {formatBytes(totalUploadSpeed)}/s</span>
-        {/if}
-        <span class="speed-pill">↓ {formatBytes(stats.downloadSpeed)}/s</span>
-      </div>
-    </footer>
+    {#if selectedTask}
+      <InspectorPanel
+        item={selectedTask}
+        peakSpeed={peakSpeeds[selectedTask.gid] ?? 0}
+        onClose={() => (selectedGid = null)}
+        onCmd={runCmd}
+        onRedownload={redownload}
+        onRefreshLink={(entry) => (refreshTarget = entry)}
+      />
+    {/if}
   </div>
+
+  <footer class="statusbar">
+    <span class="dot" class:online={connected}></span>
+    <span>{connected ? "Connected" : "Disconnected"}</span>
+    <span class="sep">·</span>
+    <span>aria2c RPC</span>
+    <span class="sep">·</span>
+    <span>{allTasks.length} downloads</span>
+    <span class="sep">·</span>
+    <span>↓ {formatBytes(stats.downloadSpeed)}/s</span>
+    <span class="sep">·</span>
+    <span>↑ {formatBytes(totalUploadSpeed)}/s</span>
+  </footer>
 </div>
 
 {#if showModal}

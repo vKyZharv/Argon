@@ -1,5 +1,14 @@
+export interface AriaUri {
+  uri: string;
+}
+
 export interface AriaFile {
+  index?: string;
   path: string;
+  length?: string;
+  completedLength?: string;
+  selected?: string;
+  uris?: AriaUri[];
 }
 
 export interface BitTorrentInfo {
@@ -17,8 +26,10 @@ export interface Download {
   totalLength: string;
   downloadSpeed: string;
   uploadSpeed?: string;
+  uploadedLength?: string;
   connections?: string;
   numSeeders?: string;
+  infoHash?: string;
   errorMessage: string;
   files: AriaFile[];
   followedBy?: string[];
@@ -59,12 +70,16 @@ export interface UnifiedTask {
   totalLength: string;
   downloadSpeed?: string;
   uploadSpeed?: string;
+  uploadedLength?: string;
   connections?: string;
   numSeeders?: string;
+  infoHash?: string;
   isTorrent?: boolean;
   eta?: string;
+  etaSeconds: number;
   errorMessage: string;
   path: string;
+  files: AriaFile[];
   url?: string;
   finishedAt?: number;
   rawHistory?: HistoryEntry;
@@ -113,4 +128,4 @@ export interface QueuedTorrent {
 }
 
 export type ThemeConfig = Record<string, string>;
-export type Tab = "all" | "running" | "queued" | "history" | "settings";
+export type Tab = "all" | "running" | "queued" | "history" | "torrents" | "settings";
